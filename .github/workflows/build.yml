@@ -15,8 +15,8 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
+      # ubuntu-latest ships the Android SDK (ANDROID_HOME set, platform 34 + build-tools
+      # present, licenses accepted), so no setup-android step is needed.
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
