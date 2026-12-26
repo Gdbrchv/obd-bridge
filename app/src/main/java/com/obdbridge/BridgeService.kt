@@ -30,30 +30,35 @@ class BridgeService : Service() {
 
     private val port = AtomicReference<UsbSerialPort?>()
     private val client = AtomicReference<Socket?>()
+    private val pump = AtomicReference<SerialInputOutputManager?>()
 
     @Volatile private var server: ServerSocket? = null
-    @Volatile private var running = false
+    @Volatile private var serving = false
     private val threads = Executors.newCachedThreadPool()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundNotice("Starting\u2026")
-        if (!running) {
-            running = true
-            @Suppress("DEPRECATION")
-            val device: UsbDevice? = intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-            threads.execute { run(device) }
+        @Suppress("DEPRECATION")
+        val device: UsbDevice? = intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        // Bring the TCP server up once and keep it; it outlives any single adapter.
+        if (!serving) {
+            serving = true
+            threads.execute { serve() }
         }
+        // (Re)open the adapter on every start command: the first plug-in, a replug, or a
+        // retry after a failed attempt. Nothing is gated behind a flag that could stay
+        // stuck "on" and leave the service alive but idle on "Starting\u2026".
+        threads.execute { openOrReport(device) }
         return START_STICKY
     }
 
-    private fun run(wanted: UsbDevice?) {
+    private fun openOrReport(wanted: UsbDevice?) {
         try {
             openUsb(wanted)
-            serve()
         } catch (e: Exception) {
-            update("Problem: ${e.message}")
+            update("Problem: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -68,6 +73,10 @@ class BridgeService : Service() {
                 "no USB permission \u2014 unplug and replug, and tick \"use by default for this USB device\""
             )
         }
+        // Drop any adapter a previous attach left open before taking this one.
+        pump.getAndSet(null)?.stop()
+        port.getAndSet(null)?.let { old -> try { old.close() } catch (_: Exception) {} }
+
         val connection = manager.openDevice(driver.device)
             ?: throw IllegalStateException("could not open the USB device")
         val usbPort = driver.ports[0]
@@ -77,7 +86,7 @@ class BridgeService : Service() {
         port.set(usbPort)
 
         // USB -> the connected TCP client.
-        val pump = SerialInputOutputManager(usbPort, object : SerialInputOutputManager.Listener {
+        val reader = SerialInputOutputManager(usbPort, object : SerialInputOutputManager.Listener {
             override fun onNewData(data: ByteArray) {
                 val sock = client.get() ?: return
                 try {
@@ -89,21 +98,34 @@ class BridgeService : Service() {
 
             override fun onRunError(e: Exception) = update("USB read stopped: ${e.message}")
         })
-        threads.execute(pump)
+        pump.set(reader)
+        threads.execute(reader)
         update("Adapter open. Waiting for the car-check app on port 2000\u2026")
     }
 
     private fun serve() {
-        val srv = ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1"))
+        val srv: ServerSocket
+        try {
+            srv = ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1"))
+        } catch (e: Exception) {
+            serving = false
+            update("Problem opening port $PORT: ${e.message ?: e.javaClass.simpleName}")
+            return
+        }
         server = srv
-        while (running) {
-            val sock = srv.accept()
+        while (serving) {
+            val sock: Socket
+            try {
+                sock = srv.accept()
+            } catch (_: Exception) {
+                break  // server closed on shutdown, or accept failed; stop serving
+            }
             client.getAndSet(sock)?.closeQuietly()
             update("Car-check app connected.")
             try {
                 val buffer = ByteArray(4096)
                 val input = sock.getInputStream()
-                while (running) {
+                while (serving) {
                     val n = input.read(buffer)
                     if (n < 0) break
                     port.get()?.write(buffer.copyOf(n), WRITE_TIMEOUT_MS)
@@ -112,7 +134,7 @@ class BridgeService : Service() {
                 // client went away or the adapter errored; fall through and wait again
             } finally {
                 sock.closeQuietly()
-                update("App disconnected. Adapter still open, waiting\u2026")
+                if (serving) update("App disconnected. Adapter still open, waiting\u2026")
             }
         }
     }
@@ -148,12 +170,13 @@ class BridgeService : Service() {
     }
 
     override fun onDestroy() {
-        running = false
+        serving = false
         try {
             server?.close()
         } catch (_: Exception) {
         }
         client.get()?.closeQuietly()
+        pump.getAndSet(null)?.stop()
         try {
             port.get()?.close()
         } catch (_: Exception) {
